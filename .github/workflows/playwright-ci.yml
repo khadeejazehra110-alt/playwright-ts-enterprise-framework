@@ -1,4 +1,4 @@
-name: Playwright - Test Execution On Demand
+name: Playwright trigger
 
 # Manual trigger only - run a single spec, a folder/suite (e.g. tests/api, tests/ui),
 # or a filtered subset of test cases on demand.
