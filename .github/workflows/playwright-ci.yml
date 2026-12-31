@@ -1,42 +1,163 @@
-name: Playwright CI Quality Gate
+name: Playwright - Test Execution On Demand
 
+# Manual trigger only - run a single spec, a folder/suite (e.g. tests/api, tests/ui),
+# or a filtered subset of test cases on demand.
 on:
   workflow_dispatch:
+    inputs:
+      test_target:
+        description: 'Spec file, folder (e.g. tests/api or tests/ui), or filename pattern to run. Leave as "tests" to run all specs.'
+        required: false
+        default: 'tests'
+        type: string
+      grep:
+        description: 'Optional --grep pattern to filter test titles (e.g. @smoke or a test name substring).'
+        required: false
+        default: ''
+        type: string
+      browser:
+        description: 'Browser project(s) to run.'
+        required: false
+        default: 'chromium'
+        type: choice
+        options:
+          - chromium
+          - firefox
+          - webkit
+          - all
+      headed:
+        description: 'Run in headed mode (uses xvfb-run on Linux runners).'
+        required: false
+        default: false
+        type: boolean
+      workers:
+        description: 'Optional worker count override (e.g. 1 for serial execution).'
+        required: false
+        default: '1'
+        type: string
+      execution_mode:
+        description: 'How the per-spec "test" jobs are scheduled: parallel (all at once) or sequential (one at a time).'
+        required: false
+        default: 'parallel'
+        type: choice
+        options:
+          - parallel
+          - sequential
+      base_url:
+        description: 'Optional BASE_URL override for this run.'
+        required: false
+        default: ''
+        type: string
 
 jobs:
-  e2e-and-api-tests:
-    timeout-minutes: 20
+  # Resolves test_target (single file, folder, or pattern) into individual spec files
+  # so the "test" job fans out into one matrix entry per spec with its own report artifact.
+  discover:
     runs-on: ubuntu-latest
+    outputs:
+      specs: ${{ steps.find.outputs.specs }}
     steps:
-      - name: Checkout repository
+      - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Find matching spec files
+        id: find
+        shell: bash
+        run: |
+          TARGET="${{ inputs.test_target }}"
+          mapfile -t FILES < <(
+            if [ -f "$TARGET" ]; then
+              printf '%s\n' "$TARGET"
+            elif [ -d "$TARGET" ]; then
+              find "$TARGET" -type f -name '*.spec.ts' | sort
+            else
+              find tests -type f -name "$TARGET" | sort
+            fi
+          )
+          if [ "${#FILES[@]}" -eq 0 ]; then
+            echo "::error::No spec files matched test_target: '$TARGET'"
+            exit 1
+          fi
+          echo "Matched spec files:"
+          printf '  - %s\n' "${FILES[@]}"
+          JSON=$(printf '%s\n' "${FILES[@]}" | jq -R . | jq -s -c .)
+          echo "specs=$JSON" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: discover
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ inputs.execution_mode == 'sequential' && 1 || 256 }}
+      matrix:
+        spec: ${{ fromJson(needs.discover.outputs.specs) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CI: true
+      BROWSER: ${{ inputs.browser }}
+      RUN_ID: ${{ format('{0}-{1}', github.run_id, github.run_attempt) }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 20
+          cache: 'npm'
 
       - name: Install dependencies
-        run: npm install
+        run: npm ci
 
-      - name: Install Playwright Browsers
-        run: npx playwright install --with-deps chromium
+      - name: Install Playwright browsers
+        run: |
+          if [ "${{ inputs.browser }}" = "all" ]; then
+            npx playwright install --with-deps
+          else
+            npx playwright install --with-deps "${{ inputs.browser }}"
+          fi
 
-      - name: Run Playwright UI & API tests
-        run: npx playwright test
+      - name: Resolve artifact name for this spec
+        id: specname
+        shell: bash
+        run: |
+          SPEC_NAME=$(basename "${{ matrix.spec }}" .spec.ts)
+          SPEC_NAME=$(basename "$SPEC_NAME" .ts)
+          echo "name=$SPEC_NAME" >> "$GITHUB_OUTPUT"
 
-      - name: Upload Playwright HTML Report
+      - name: Run Playwright test
+        shell: bash
+        env:
+          BASE_URL: ${{ inputs.base_url }}
+        run: |
+          ARGS=(test "${{ matrix.spec }}")
+          if [ -n "${{ inputs.grep }}" ]; then
+            ARGS+=(--grep "${{ inputs.grep }}")
+          fi
+          if [ "${{ inputs.headed }}" = "true" ]; then
+            ARGS+=(--headed)
+          fi
+          if [ -n "${{ inputs.workers }}" ]; then
+            ARGS+=("--workers=${{ inputs.workers }}")
+          fi
+          echo "Running: npx playwright ${ARGS[*]}"
+          if [ "${{ inputs.headed }}" = "true" ]; then
+            xvfb-run --auto-servernum npx playwright "${ARGS[@]}"
+          else
+            npx playwright "${ARGS[@]}"
+          fi
+
+      - name: Upload Playwright report
+        if: always()
         uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
         with:
-          name: playwright-report
-          path: playwright-report/
-          retention-days: 14
-
-      - name: Upload Screenshots, PDFs & JSON Results
-        uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
-        with:
-          name: test-evidence-screenshots-and-pdf
-          path: test-results/
-          retention-days: 14
+          name: playwright-report-${{ steps.specname.outputs.name }}-${{ github.run_id }}
+          path: |
+            playwright-report/
+            test-results/
+          if-no-files-found: ignore
+          retention-days: 30
